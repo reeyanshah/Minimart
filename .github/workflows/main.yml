@@ -1,5 +1,11 @@
 name: Build APK
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -9,12 +15,69 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: Extract Android project
+        shell: bash
+        run: |
+          mapfile -d '' archives < <(find . -maxdepth 1 -type f -iname '*.zip' -print0)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "Expected exactly one ZIP archive in the repository root, found ${#archives[@]}" >&2
+            exit 1
+          fi
+          archive="${archives[0]}"
+          echo "Extracting $archive"
+          if [ -d src ]; then
+            find src -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          else
+            mkdir -p src
+          fi
+          unzip -q "$archive" -d src
+      - name: Detect Android project root
+        id: project
+        shell: bash
+        run: |
+          project_root="$(find src -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f 2-)"
+          if [ -z "$project_root" ]; then
+            project_root="$(find src -type f -name 'build.gradle*' -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f 2-)"
+          fi
+          if [ -z "$project_root" ]; then
+            echo "Could not find an Android Gradle project under src/" >&2
+            exit 1
+          fi
+          echo "root=$project_root" >> "$GITHUB_OUTPUT"
+          if [ -f "$project_root/gradlew" ]; then
+            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: gradle/actions/setup-gradle@v4
+        if: steps.project.outputs.has_wrapper != 'true'
         with:
           gradle-version: '8.7'
-      - run: unzip MiniMart-android.zip -d src
-      - run: gradle -p src assembleDebug
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+      - name: Build debug APK
+        env:
+          ANDROID_PROJECT_ROOT: ${{ steps.project.outputs.root }}
+        shell: bash
+        run: |
+          cd "$ANDROID_PROJECT_ROOT"
+          sdk_path="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$sdk_path" ]; then
+            echo "Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set" >&2
+            exit 1
+          fi
+          printf 'sdk.dir=%s\n' "$sdk_path" > local.properties
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: MiniMart-apk
-          path: src/app/build/outputs/apk/debug/app-debug.apk
+          path: '**/build/outputs/apk/debug/app-debug.apk'
+          if-no-files-found: error
