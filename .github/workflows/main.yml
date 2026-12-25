@@ -1,5 +1,11 @@
 name: Build APK
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -10,52 +16,62 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
       - name: Extract Android project
-        run: unzip MiniMart-android.zip -d src
+        shell: bash
+        run: |
+          archive="$(find . -type f -name 'MiniMart-android.zip' -not -path './.git/*' -print -quit)"
+          if [ -z "$archive" ]; then
+            echo "Could not find MiniMart-android.zip anywhere in the repository" >&2
+            exit 1
+          fi
+          if [ -d src ]; then
+            find src -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          else
+            mkdir -p src
+          fi
+          unzip -q "$archive" -d src
       - name: Detect Android project root
         id: project
         shell: bash
         run: |
-          project_root="$(find src -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit | xargs -r dirname)"
+          project_root="$(find src -type f \( -name settings.gradle -o -name settings.gradle.kts \) -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f 2-)"
           if [ -z "$project_root" ]; then
-            project_root="$(find src -type f -name gradlew -print -quit | xargs -r dirname)"
-          fi
-          if [ -z "$project_root" ]; then
-            project_root="$(find src -type f \( -name build.gradle -o -name build.gradle.kts \) -print -quit | xargs -r dirname)"
+            project_root="$(find src -type f -name 'build.gradle*' -printf '%d\t%h\n' | sort -n | head -n 1 | cut -f 2-)"
           fi
           if [ -z "$project_root" ]; then
             echo "Could not find an Android Gradle project under src/" >&2
             exit 1
           fi
           echo "root=$project_root" >> "$GITHUB_OUTPUT"
+          if [ -f "$project_root/gradlew" ]; then
+            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.project.outputs.has_wrapper != 'true'
+        with:
+          gradle-version: '8.7'
       - name: Build debug APK
         env:
           ANDROID_PROJECT_ROOT: ${{ steps.project.outputs.root }}
         shell: bash
         run: |
           cd "$ANDROID_PROJECT_ROOT"
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleDebug
-          else
-            gradle assembleDebug
-          fi
-      - name: Locate debug APK
-        id: apk
-        env:
-          ANDROID_PROJECT_ROOT: ${{ steps.project.outputs.root }}
-        shell: bash
-        run: |
-          apk_path="$(find "$ANDROID_PROJECT_ROOT" -type f -path '*/build/outputs/apk/debug/app-debug.apk' -print -quit)"
-          if [ -z "$apk_path" ]; then
-            echo "Could not find app-debug.apk under the Android project root" >&2
+          sdk_path="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$sdk_path" ]; then
+            echo "Neither ANDROID_HOME nor ANDROID_SDK_ROOT is set" >&2
             exit 1
           fi
-          echo "path=$apk_path" >> "$GITHUB_OUTPUT"
+          printf 'sdk.dir=%s\n' "$sdk_path" > local.properties
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: MiniMart-apk
-          path: ${{ steps.apk.outputs.path }}
+          path: '**/build/outputs/apk/debug/app-debug.apk'
+          if-no-files-found: error
